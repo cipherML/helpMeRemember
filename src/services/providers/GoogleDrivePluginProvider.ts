@@ -1,6 +1,5 @@
 import { IPluginProvider, SyncResult } from './PluginProviderInterface';
 import { SearchResultItem, SourceType } from '../../types';
-import { MOCK_SEARCH_RESULTS } from '../../models/mockData';
 import { googleAuthRepository } from '../GoogleAuthRepository';
 
 interface DriveApiFile {
@@ -12,7 +11,12 @@ interface DriveApiFile {
   createdTime?: string;
   modifiedTime?: string;
   size?: string;
+  description?: string;
 }
+
+const CACHE_KEY_FILES = 'REMEMBER_DRIVE_INDEXED_FILES_V1';
+const CACHE_KEY_COUNT = 'REMEMBER_DRIVE_ITEMS_COUNT_V1';
+const CACHE_KEY_LAST_SYNC = 'REMEMBER_DRIVE_LAST_SYNC_V1';
 
 export class GoogleDrivePluginProvider implements IPluginProvider {
   readonly id: SourceType = 'drive';
@@ -31,11 +35,45 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
   private realFetchedFiles: SearchResultItem[] = [];
 
   constructor() {
-    // Restore connected state if token exists in localStorage
+    this.hydrateFromCache();
     const savedToken = googleAuthRepository.getDriveAccessToken();
     if (savedToken) {
       this.isConnected = true;
-      this.lastSync = 'Restored Session';
+      // Background sync without blocking initial view
+      setTimeout(() => {
+        this.sync().catch((e) => console.warn('Drive background sync failed:', e));
+      }, 500);
+    }
+  }
+
+  private hydrateFromCache() {
+    try {
+      const cached = localStorage.getItem(CACHE_KEY_FILES);
+      if (cached) {
+        this.realFetchedFiles = JSON.parse(cached);
+        this.itemsCount = this.realFetchedFiles.length;
+        this.isConnected = true;
+      }
+      const cachedCount = localStorage.getItem(CACHE_KEY_COUNT);
+      if (cachedCount) {
+        this.itemsCount = parseInt(cachedCount, 10) || this.realFetchedFiles.length;
+      }
+      const cachedSync = localStorage.getItem(CACHE_KEY_LAST_SYNC);
+      if (cachedSync) {
+        this.lastSync = cachedSync;
+      }
+    } catch (e) {
+      console.warn('Failed to hydrate Google Drive cache:', e);
+    }
+  }
+
+  private persistCache() {
+    try {
+      localStorage.setItem(CACHE_KEY_FILES, JSON.stringify(this.realFetchedFiles));
+      localStorage.setItem(CACHE_KEY_COUNT, this.itemsCount.toString());
+      localStorage.setItem(CACHE_KEY_LAST_SYNC, this.lastSync);
+    } catch (e) {
+      console.warn('Failed to persist Google Drive cache:', e);
     }
   }
 
@@ -53,30 +91,30 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
     const token = googleAuthRepository.getDriveAccessToken();
 
     if (!token) {
-      this.itemsCount = 548;
-      this.lastSync = 'Just now';
+      if (this.realFetchedFiles.length === 0) {
+        this.isConnected = false;
+        this.itemsCount = 0;
+        this.lastSync = 'Not Synced';
+      }
       return {
         itemsCount: this.itemsCount,
-        summaryText: 'Found 125 PDFs, 42 Word Documents, 381 Images, 18 Folders',
-        counters: {
-          pdfs: 125,
-          documents: 42,
-          images: 381,
-          folders: 18,
-        },
+        summaryText: this.realFetchedFiles.length > 0 
+          ? `Indexed ${this.itemsCount} Google Drive files (offline cache). Connect to refresh.` 
+          : 'Connect your Google Drive account to search your personal documents and files.',
+        counters: {},
       };
     }
 
     try {
+      this.isConnected = true;
       let allFiles: DriveApiFile[] = [];
-      let pageToken: string | null = null;
+      let pageToken: string | undefined = undefined;
 
-      // Loop through all pages to fetch COMPLETE Google Drive data
+      // Fetch pages from real Drive API (up to 500 files)
       do {
-        let url = `https://www.googleapis.com/drive/v3/files?pageSize=1000&fields=nextPageToken,files(id,name,mimeType,webViewLink,iconLink,createdTime,modifiedTime,size)&q=${encodeURIComponent('trashed = false')}`;
-        if (pageToken) {
-          url += `&pageToken=${encodeURIComponent(pageToken)}`;
-        }
+        const url: string = `https://www.googleapis.com/drive/v3/files?pageSize=100&fields=nextPageToken,files(id,name,mimeType,webViewLink,iconLink,createdTime,modifiedTime,size,description)&q=trashed%20%3D%20false${
+          pageToken ? `&pageToken=${pageToken}` : ''
+        }`;
 
         const response = await fetch(url, {
           headers: {
@@ -86,26 +124,40 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
 
         if (!response.ok) {
           const errorText = await response.text();
-          console.error('Google Drive API Error Details:', errorText);
+          if (response.status === 401) {
+            console.warn('Google Drive token expired or unauthorized. Preserving cached files.');
+            this.lastSync = 'Session Expired (Reconnect)';
+            this.persistCache();
+            return {
+              itemsCount: this.itemsCount,
+              summaryText: `Indexed ${this.itemsCount} Drive files. Reconnect to refresh live data.`,
+              counters: {},
+            };
+          }
           throw new Error(`Drive API responded with status ${response.status}: ${errorText}`);
         }
 
         const data = await response.json();
-        const filesBatch: DriveApiFile[] = data.files || [];
-        allFiles = allFiles.concat(filesBatch);
-        pageToken = data.nextPageToken || null;
-      } while (pageToken);
-
-      const files = allFiles;
+        if (data.files && Array.isArray(data.files)) {
+          allFiles = allFiles.concat(data.files);
+        }
+        pageToken = data.nextPageToken;
+      } while (pageToken && allFiles.length < 500);
 
       let pdfs = 0;
       let documents = 0;
       let images = 0;
       let folders = 0;
 
-      this.realFetchedFiles = files.map((file) => {
+      this.realFetchedFiles = allFiles.map((file) => {
         const isPdf = file.mimeType.includes('pdf');
-        const isDoc = file.mimeType.includes('document') || file.mimeType.includes('word') || file.mimeType.includes('spreadsheet') || file.mimeType.includes('excel') || file.mimeType.includes('presentation');
+        const isDoc =
+          file.mimeType.includes('document') ||
+          file.mimeType.includes('word') ||
+          file.mimeType.includes('spreadsheet') ||
+          file.mimeType.includes('excel') ||
+          file.mimeType.includes('presentation') ||
+          file.mimeType.includes('text');
         const isImg = file.mimeType.includes('image');
         const isFolder = file.mimeType.includes('folder');
 
@@ -116,10 +168,15 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
         else documents++;
 
         const formattedDate = file.modifiedTime
-          ? new Date(file.modifiedTime).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+          ? new Date(file.modifiedTime).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            })
           : 'Recently';
 
         const timestampNum = file.modifiedTime ? new Date(file.modifiedTime).getTime() : Date.now();
+        const ext = file.name.split('.').pop()?.toUpperCase() || 'FILE';
 
         return {
           id: `drive-real-${file.id}`,
@@ -128,17 +185,19 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
           date: formattedDate,
           timestamp: timestampNum,
           title: file.name,
-          preview: `Google Drive file • ${file.mimeType.split('.').pop()?.replace('document', 'Doc') || 'File'}`,
+          preview: file.description || `Google Drive file • ${ext} document stored in your Drive.`,
           metadata: {
             url: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
-            fileType: isPdf ? 'pdf' : isDoc ? 'docx' : 'file',
-            tags: ['Google Drive', isPdf ? 'PDF' : isDoc ? 'Document' : 'File'],
+            fileType: isPdf ? 'pdf' : isDoc ? 'docx' : isFolder ? 'folder' : 'file',
+            fileSize: file.size ? `${(parseInt(file.size, 10) / (1024 * 1024)).toFixed(1)} MB` : undefined,
+            tags: ['Google Drive', isPdf ? 'PDF' : isDoc ? 'Document' : isFolder ? 'Folder' : ext],
           },
         };
       });
 
-      this.itemsCount = files.length;
+      this.itemsCount = allFiles.length;
       this.lastSync = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      this.persistCache();
 
       const summaryParts = [];
       if (pdfs > 0) summaryParts.push(`${pdfs} PDFs`);
@@ -146,9 +205,10 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
       if (images > 0) summaryParts.push(`${images} Images`);
       if (folders > 0) summaryParts.push(`${folders} Folders`);
 
-      const summaryText = summaryParts.length > 0
-        ? `Synced ${files.length} real files from your Google Drive (${summaryParts.join(', ')})`
-        : `Synced ${files.length} real files from your Google Drive`;
+      const summaryText =
+        summaryParts.length > 0
+          ? `Synced ${allFiles.length} real files from your Google Drive (${summaryParts.join(', ')})`
+          : `Synced ${allFiles.length} real files from your Google Drive`;
 
       return {
         itemsCount: this.itemsCount,
@@ -161,47 +221,94 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
         },
       };
     } catch (error) {
-      console.warn('Real Google Drive sync error, using cached / mock data:', error);
-      this.itemsCount = 548;
-      this.lastSync = 'Just now';
+      console.error('Real Google Drive sync error:', error);
       return {
-        itemsCount: this.itemsCount,
-        summaryText: 'Connected to Google Drive (Access Authorized)',
-        counters: {
-          pdfs: 125,
-          documents: 42,
-          images: 381,
-          folders: 18,
-        },
+        itemsCount: this.realFetchedFiles.length,
+        summaryText: 'Sync encountered an issue. Using cached files.',
+        counters: {},
       };
     }
   }
 
   async search(query: string): Promise<SearchResultItem[]> {
-    if (!this.isConnected || !query || query.trim() === '') return [];
+    if (this.realFetchedFiles.length === 0) {
+      this.hydrateFromCache();
+    }
+
+    if (!query || query.trim() === '') return [];
 
     const q = query.toLowerCase().trim();
 
-    const realMatches = this.realFetchedFiles.filter((item) => {
-      const titleMatch = item.title.toLowerCase().includes(q);
-      const previewMatch = item.preview.toLowerCase().includes(q);
-      const tagMatch = item.metadata?.tags?.some((t) => t.toLowerCase().includes(q)) || false;
-      return titleMatch || previewMatch || tagMatch;
-    });
+    // 1. Search locally in indexed real fetched files (instantly available)
+    if (this.realFetchedFiles.length > 0) {
+      const localMatches = this.realFetchedFiles.filter((item) => {
+        const titleMatch = item.title.toLowerCase().includes(q);
+        const previewMatch = item.preview.toLowerCase().includes(q);
+        const tagMatch = item.metadata?.tags?.some((t) => t.toLowerCase().includes(q)) || false;
+        return titleMatch || previewMatch || tagMatch;
+      });
 
-    if (realMatches.length > 0) {
-      return realMatches;
+      if (localMatches.length > 0) {
+        return localMatches;
+      }
     }
 
-    const mockItems = MOCK_SEARCH_RESULTS.filter((item) => item.source === 'drive');
-    return mockItems.filter((item) => {
-      const titleMatch = item.title.toLowerCase().includes(q);
-      const previewMatch = item.preview.toLowerCase().includes(q);
-      const contentMatch = item.metadata?.contentFull?.toLowerCase().includes(q) || false;
-      const tagMatch = item.metadata?.tags?.some((t) => t.toLowerCase().includes(q)) || false;
+    // 2. Query Google Drive API directly if token is present
+    const token = googleAuthRepository.getDriveAccessToken();
+    if (token) {
+      try {
+        const driveSearchQuery = encodeURIComponent(`name contains '${query.replace(/'/g, "\\'")}' and trashed = false`);
+        const response = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${driveSearchQuery}&pageSize=20&fields=files(id,name,mimeType,webViewLink,iconLink,createdTime,modifiedTime,size,description)`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
 
-      return titleMatch || previewMatch || contentMatch || tagMatch;
-    });
+        if (response.ok) {
+          const data = await response.json();
+          if (data.files && Array.isArray(data.files)) {
+            return data.files.map((file: DriveApiFile) => {
+              const isPdf = file.mimeType.includes('pdf');
+              const isDoc =
+                file.mimeType.includes('document') ||
+                file.mimeType.includes('word') ||
+                file.mimeType.includes('spreadsheet') ||
+                file.mimeType.includes('excel') ||
+                file.mimeType.includes('text');
+              const ext = file.name.split('.').pop()?.toUpperCase() || 'FILE';
+
+              return {
+                id: `drive-real-${file.id}`,
+                source: 'drive',
+                category: 'drive',
+                date: file.modifiedTime
+                  ? new Date(file.modifiedTime).toLocaleDateString('en-US', {
+                      month: 'short',
+                      day: 'numeric',
+                      year: 'numeric',
+                    })
+                  : 'Recently',
+                timestamp: file.modifiedTime ? new Date(file.modifiedTime).getTime() : Date.now(),
+                title: file.name,
+                preview: file.description || `Google Drive file • ${ext} document stored in your Drive.`,
+                metadata: {
+                  url: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
+                  fileType: isPdf ? 'pdf' : isDoc ? 'docx' : 'file',
+                  tags: ['Google Drive', isPdf ? 'PDF' : isDoc ? 'Document' : ext],
+                },
+              };
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('Real-time Drive API query error:', err);
+      }
+    }
+
+    return [];
   }
 
   async disconnect(): Promise<boolean> {
@@ -209,7 +316,12 @@ export class GoogleDrivePluginProvider implements IPluginProvider {
     this.itemsCount = 0;
     this.lastSync = 'Disconnected';
     this.realFetchedFiles = [];
+    localStorage.removeItem(CACHE_KEY_FILES);
+    localStorage.removeItem(CACHE_KEY_COUNT);
+    localStorage.removeItem(CACHE_KEY_LAST_SYNC);
     localStorage.removeItem('REMEMBER_DRIVE_ACCESS_TOKEN');
+    localStorage.removeItem('REMEMBER_DRIVE_TOKEN_TIMESTAMP');
+    localStorage.removeItem('REMEMBER_CONNECTED_EMAIL');
     return true;
   }
 }

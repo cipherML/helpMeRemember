@@ -141,14 +141,14 @@ export const SettingsScreen: React.FC = () => {
             />
             <div>
               <div className="font-extrabold text-lg text-[#191c1d] dark:text-[#e1e3e4] flex items-center gap-2">
-                {userProfile?.name || 'Mayur Pawar'}
+                {userProfile?.name || 'Google Account'}
                 <span className="text-[10px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 px-2.5 py-0.5 rounded-full flex items-center gap-1 border border-emerald-500/20">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
                   Google Connected
                 </span>
               </div>
               <div className="text-xs text-[#757684] mt-0.5">
-                {userProfile?.email || 'mayurpawar.ml@gmail.com'}
+                {userProfile?.email || 'Connected Google Account'}
               </div>
             </div>
           </div>

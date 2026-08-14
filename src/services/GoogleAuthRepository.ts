@@ -20,9 +20,17 @@ export class GoogleAuthRepository {
     return this.driveAccessToken || localStorage.getItem('REMEMBER_DRIVE_ACCESS_TOKEN');
   }
 
-  public setDriveAccessToken(token: string) {
+  public getConnectedEmail(): string {
+    return localStorage.getItem('REMEMBER_CONNECTED_EMAIL') || '';
+  }
+
+  public setDriveAccessToken(token: string, email?: string) {
     this.driveAccessToken = token;
     localStorage.setItem('REMEMBER_DRIVE_ACCESS_TOKEN', token);
+    localStorage.setItem('REMEMBER_DRIVE_TOKEN_TIMESTAMP', Date.now().toString());
+    if (email) {
+      localStorage.setItem('REMEMBER_CONNECTED_EMAIL', email);
+    }
   }
 
   /**
@@ -30,12 +38,12 @@ export class GoogleAuthRepository {
    * or falls back to standard Google OAuth popup flow.
    */
   public async signInWithGoogle(scope: string = 'openid profile email'): Promise<{ user: UserProfile; token: string }> {
-    if (isFirebaseConfigured() && auth && googleProvider) {
+    if (isFirebaseConfigured() && auth) {
       try {
         const provider = new GoogleAuthProvider();
-        // Force Google Account Chooser screen every time so user can pick any account
+        // Force Google Account Chooser screen every time so user can pick any account (work, personal, etc.)
         provider.setCustomParameters({
-          prompt: 'select_account'
+          prompt: 'select_account',
         });
         if (scope) {
           scope.split(' ').forEach((s) => provider.addScope(s));
@@ -43,12 +51,13 @@ export class GoogleAuthRepository {
         const result = await signInWithPopup(auth, provider);
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const token = credential?.accessToken || (await result.user.getIdToken());
+        const fbUser = result.user;
         
         if (credential?.accessToken) {
-          this.setDriveAccessToken(credential.accessToken);
+          this.setDriveAccessToken(credential.accessToken, fbUser.email || undefined);
+        } else if (fbUser.email) {
+          localStorage.setItem('REMEMBER_CONNECTED_EMAIL', fbUser.email);
         }
-
-        const fbUser = result.user;
 
         const dateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 

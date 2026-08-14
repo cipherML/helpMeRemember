@@ -33,6 +33,10 @@ export class GoogleAuthRepository {
     if (isFirebaseConfigured() && auth && googleProvider) {
       try {
         const provider = new GoogleAuthProvider();
+        // Force Google Account Chooser screen every time so user can pick any account
+        provider.setCustomParameters({
+          prompt: 'select_account'
+        });
         if (scope) {
           scope.split(' ').forEach((s) => provider.addScope(s));
         }
@@ -64,7 +68,7 @@ export class GoogleAuthRepository {
       }
     }
 
-    // Standard Google OAuth Popup flow fallback
+    // Standard Google OAuth Popup flow
     return new Promise((resolve, reject) => {
       localStorage.removeItem('REMEMBER_GOOGLE_AUTH_RESULT');
 

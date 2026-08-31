@@ -51,7 +51,7 @@ export class GmailPluginProvider implements IPluginProvider {
     }
   }
 
-  async sync(options?: { onProgress?: (progress: GmailSyncProgress) => void }): Promise<SyncResult> {
+  async sync(options?: { onProgress?: (progress: GmailSyncProgress) => void; maxMessages?: number }): Promise<SyncResult> {
     const token = googleAuthRepository.getGmailAccessToken();
 
     if (!token) {
@@ -74,6 +74,7 @@ export class GmailPluginProvider implements IPluginProvider {
       this.isConnected = true;
       const syncResult = await gmailIndexer.sync(token, {
         onProgress: options?.onProgress,
+        maxMessages: options?.maxMessages,
       });
 
       this.itemsCount = syncResult.itemsCount;
@@ -106,30 +107,29 @@ export class GmailPluginProvider implements IPluginProvider {
   async search(query: string): Promise<SearchResultItem[]> {
     if (!this.isConnected || !query || query.trim() === '') return [];
 
-    // 1. Search locally indexed Gmail messages using natural language semantic scoring
-    const localResults = gmailIndexer.search(query);
-
-    // 2. Query the entire live Gmail cloud mailbox (all folders, all years, all labels)
     const token = googleAuthRepository.getGmailAccessToken();
+
+    // 1. If connected with active token, run live cloud mailbox search to ensure all years/folders are covered
     if (token) {
       try {
         const liveResults = await gmailIndexer.searchLiveMailbox(token, query);
-        if (liveResults.length > 0) {
+        if (liveResults && liveResults.length > 0) {
           return liveResults;
         }
       } catch (err) {
-        console.warn('Gmail live mailbox search error:', err);
+        console.warn('Gmail live mailbox search fallback:', err);
       }
     }
 
-    return localResults;
+    // 2. Fallback to local indexed messages using precision relevance scoring
+    return gmailIndexer.search(query);
   }
 
   async disconnect(): Promise<boolean> {
     this.isConnected = false;
     this.itemsCount = 0;
     this.lastSync = 'Not Connected';
-    gmailIndexer.clearIndex();
+    await gmailIndexer.clearIndex();
     googleAuthRepository.clearGmailAccessToken();
     return true;
   }

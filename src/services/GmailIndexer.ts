@@ -1,11 +1,14 @@
 /**
- * GmailIndexer
- * 
- * Manages fetching, indexing, incremental synchronization, and natural language
- * semantic search for real Google Gmail emails using the official Gmail API (gmail.readonly).
+ * Gmail Indexer & Real-Time Natural Language Search Engine
+ * - Indexes entire mailbox into local IndexedDB cache with progressive sync
+ * - Translates natural language queries into optimized Gmail API query filters
+ * - Direct Live Mailbox Search across all folders, labels, and years
+ * - High-precision multi-factor relevance scoring (Exact phrase, Subject, Sender, Attachment, Token Coverage)
+ * - Safe Base64/MIME parsing and attachment binary downloading
  */
 
 import { SearchResultItem } from '../types';
+import { gmailStorage } from './GmailStorage';
 
 export interface EmailAttachment {
   id: string;
@@ -13,6 +16,7 @@ export interface EmailAttachment {
   mimeType: string;
   size?: string;
   sizeBytes?: number;
+  downloadUrl?: string;
 }
 
 export interface IndexedEmail {
@@ -41,8 +45,9 @@ export interface IndexedEmail {
 export interface GmailSyncProgress {
   discovered: number;
   indexed: number;
-  phase: 'discovering' | 'indexing' | 'completed' | 'failed';
-  currentSubject?: string;
+  phase: 'discovering' | 'fetching' | 'indexing' | 'completed' | 'failed';
+  currentBatch?: number;
+  totalBatches?: number;
 }
 
 export interface GmailSyncResult {
@@ -56,11 +61,19 @@ export interface GmailSyncResult {
   lastSyncedTimestamp: string;
 }
 
-const STORAGE_KEY_EMAILS = 'REMEMBER_GMAIL_INDEXED_EMAILS_V1';
-const STORAGE_KEY_COUNT = 'REMEMBER_GMAIL_ITEMS_COUNT_V1';
-const STORAGE_KEY_LAST_SYNC = 'REMEMBER_GMAIL_LAST_SYNC_V1';
-const STORAGE_KEY_LAST_TS = 'REMEMBER_GMAIL_LAST_SYNC_TS_V1';
-const STORAGE_KEY_LAST_HISTORY_ID = 'REMEMBER_GMAIL_LAST_HISTORY_ID_V1';
+const STORAGE_KEY_EMAILS_BACKUP = 'REMEMBER_GMAIL_INDEXED_EMAILS_BACKUP';
+const STORAGE_KEY_COUNT = 'REMEMBER_GMAIL_ITEMS_COUNT_V2';
+const STORAGE_KEY_LAST_SYNC = 'REMEMBER_GMAIL_LAST_SYNC_V2';
+
+// Conversational and stop words that shouldn't pollute search relevance
+const STOP_WORDS = new Set([
+  'email', 'emails', 'mail', 'mails', 'message', 'messages',
+  'show', 'find', 'search', 'get', 'look', 'give', 'fetch', 'tell', 'display',
+  'about', 'regarding', 'concerning', 'related', 'for', 'with', 'from',
+  'the', 'a', 'an', 'is', 'in', 'to', 'of', 'and', 'or', 'on', 'at', 'by',
+  'my', 'your', 'our', 'me', 'us', 'all', 'any', 'some',
+  'recent', 'latest', 'old', 'new', 'please', 'thanks', 'sent', 'received'
+]);
 
 export class GmailIndexer {
   private static instance: GmailIndexer;
@@ -80,47 +93,56 @@ export class GmailIndexer {
     return GmailIndexer.instance;
   }
 
-  private hydrateFromStorage(): void {
+  private async hydrateFromStorage(): Promise<void> {
     try {
-      const cached = localStorage.getItem(STORAGE_KEY_EMAILS);
-      if (cached) {
-        this.indexedEmails = JSON.parse(cached);
-        this.itemsCount = this.indexedEmails.length;
-      }
       const count = localStorage.getItem(STORAGE_KEY_COUNT);
       if (count) {
-        this.itemsCount = parseInt(count, 10) || this.indexedEmails.length;
+        this.itemsCount = parseInt(count, 10) || 0;
       }
       const lastSync = localStorage.getItem(STORAGE_KEY_LAST_SYNC);
       if (lastSync) {
         this.lastSyncTime = lastSync;
       }
+
+      // Load from IndexedDB
+      const loaded = await gmailStorage.loadAllEmails();
+      if (loaded && loaded.length > 0) {
+        this.indexedEmails = loaded;
+        this.itemsCount = loaded.length;
+      } else {
+        // Fallback to localStorage backup if any
+        const backup = localStorage.getItem(STORAGE_KEY_EMAILS_BACKUP);
+        if (backup) {
+          this.indexedEmails = JSON.parse(backup);
+          this.itemsCount = this.indexedEmails.length;
+        }
+      }
     } catch (e) {
-      console.warn('Failed to hydrate Gmail index from storage:', e);
+      console.warn('Failed to hydrate Gmail index:', e);
     }
   }
 
-  public persistStorage(): void {
+  public async persistStorage(): Promise<void> {
     try {
-      // Keep up to 600 most recent indexed emails in storage to prevent quota errors
-      const toSave = this.indexedEmails.slice(0, 600);
-      localStorage.setItem(STORAGE_KEY_EMAILS, JSON.stringify(toSave));
       localStorage.setItem(STORAGE_KEY_COUNT, this.itemsCount.toString());
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, this.lastSyncTime);
-      localStorage.setItem(STORAGE_KEY_LAST_TS, Date.now().toString());
-    } catch (e) {
-      console.warn('Failed to persist Gmail index:', e);
-      // Fallback: save lighter payload without full bodies
+
+      // Store in IndexedDB
+      await gmailStorage.saveEmails(this.indexedEmails);
+
+      // Lightweight backup of top 100 in LocalStorage
       try {
-        const lightweight = this.indexedEmails.slice(0, 400).map((em) => ({
+        const lightweight = this.indexedEmails.slice(0, 100).map((em) => ({
           ...em,
           htmlBody: undefined,
-          plainTextBody: em.plainTextBody.slice(0, 500),
+          plainTextBody: em.plainTextBody.slice(0, 300),
         }));
-        localStorage.setItem(STORAGE_KEY_EMAILS, JSON.stringify(lightweight));
-      } catch (err) {
-        console.error('Failed to save lightweight Gmail index', err);
+        localStorage.setItem(STORAGE_KEY_EMAILS_BACKUP, JSON.stringify(lightweight));
+      } catch (_) {
+        // Ignore backup quota errors
       }
+    } catch (e) {
+      console.warn('Failed to persist Gmail index:', e);
     }
   }
 
@@ -247,7 +269,7 @@ export class GmailIndexer {
   /**
    * Fetches full Gmail message details by message ID
    */
-  private async fetchMessageDetails(token: string, messageId: string): Promise<IndexedEmail | null> {
+  public async fetchMessageDetails(token: string, messageId: string): Promise<IndexedEmail | null> {
     try {
       const response = await fetch(
         `https://www.googleapis.com/gmail/v1/users/me/messages/${messageId}?format=full`,
@@ -350,17 +372,21 @@ export class GmailIndexer {
       maxMessages?: number;
     }
   ): Promise<GmailSyncResult> {
+    if (!token) {
+      throw new Error('No Gmail access token available for synchronization.');
+    }
+
     if (this.isSyncing) {
       return {
         itemsCount: this.itemsCount,
-        summaryText: `Synchronization currently in progress... (${this.itemsCount} indexed)`,
+        summaryText: `${this.itemsCount} emails indexed (Sync in progress...)`,
         counters: { emails: this.itemsCount, pdfs: 0, attachments: 0 },
         lastSyncedTimestamp: this.lastSyncTime,
       };
     }
 
     this.isSyncing = true;
-    const maxMessages = options?.maxMessages || 600;
+    const maxMessages = options?.maxMessages || 1200;
 
     try {
       // Step 1: Discover message list across the whole mailbox
@@ -382,83 +408,76 @@ export class GmailIndexer {
         });
 
         if (!listRes.ok) {
-          if (listRes.status === 401) {
-            throw new Error('TOKEN_EXPIRED');
-          }
-          throw new Error(`Gmail API returned status ${listRes.status}`);
+          if (listRes.status === 401) throw new Error('TOKEN_EXPIRED');
+          break;
         }
 
         const listData = await listRes.json();
         if (listData.messages && Array.isArray(listData.messages)) {
-          const ids = listData.messages.map((m: any) => m.id);
-          allMessageIds.push(...ids);
-
-          if (options?.onProgress) {
-            options.onProgress({
-              discovered: allMessageIds.length,
-              indexed: 0,
-              phase: 'discovering',
-            });
-          }
+          const ids = listData.messages.map((m: { id: string }) => m.id);
+          allMessageIds = allMessageIds.concat(ids);
         }
 
         pageToken = listData.nextPageToken;
+
+        if (options?.onProgress) {
+          options.onProgress({
+            discovered: allMessageIds.length,
+            indexed: this.indexedEmails.length,
+            phase: 'discovering',
+          });
+        }
       } while (pageToken && allMessageIds.length < targetDiscovered);
 
       const discoveredCount = allMessageIds.length;
 
-      // Step 2: Incremental check - identify new messages not in existing index
+      // Step 2: Incremental synchronization - identify new messages not in cache
       const existingIdMap = new Map<string, IndexedEmail>();
       this.indexedEmails.forEach((em) => existingIdMap.set(em.id, em));
 
       const newIdsToFetch = allMessageIds.filter((id) => !existingIdMap.has(id));
       const newlyFetchedEmails: IndexedEmail[] = [];
 
-      // Concurrently fetch message details in batches of 10
-      const BATCH_SIZE = 10;
+      // Concurrently fetch message details in batches of 12
+      const BATCH_SIZE = 12;
       for (let i = 0; i < newIdsToFetch.length; i += BATCH_SIZE) {
         const batch = newIdsToFetch.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
           batch.map((id) => this.fetchMessageDetails(token, id))
         );
 
-        results.forEach((item) => {
-          if (item) newlyFetchedEmails.push(item);
+        results.forEach((email) => {
+          if (email) {
+            newlyFetchedEmails.push(email);
+            existingIdMap.set(email.id, email);
+          }
         });
 
         if (options?.onProgress) {
-          const currentIndexed = this.indexedEmails.length + newlyFetchedEmails.length;
           options.onProgress({
             discovered: discoveredCount,
-            indexed: currentIndexed,
-            phase: 'indexing',
-            currentSubject: results[0]?.subject,
+            indexed: existingIdMap.size,
+            phase: 'fetching',
+            currentBatch: Math.floor(i / BATCH_SIZE) + 1,
+            totalBatches: Math.ceil(newIdsToFetch.length / BATCH_SIZE),
           });
         }
       }
 
-      // Merge newly fetched emails with existing cached emails
-      const mergedMap = new Map<string, IndexedEmail>();
-      newlyFetchedEmails.forEach((em) => mergedMap.set(em.id, em));
-      this.indexedEmails.forEach((em) => {
-        if (!mergedMap.has(em.id)) {
-          mergedMap.set(em.id, em);
-        }
-      });
-
-      this.indexedEmails = Array.from(mergedMap.values()).sort(
+      // Step 3: Rebuild sorted email index list
+      this.indexedEmails = Array.from(existingIdMap.values()).sort(
         (a, b) => b.timestamp - a.timestamp
       );
       this.itemsCount = this.indexedEmails.length;
-
-      const now = new Date();
-      this.lastSyncTime = `${now.toLocaleDateString('en-US', {
-        day: 'numeric',
+      this.lastSyncTime = new Date().toLocaleDateString('en-US', {
         month: 'short',
+        day: 'numeric',
         year: 'numeric',
-      })}, ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        hour: '2-digit',
+        minute: '2-digit',
+      });
 
-      this.persistStorage();
+      await this.persistStorage();
 
       let pdfCount = 0;
       let totalAttachments = 0;
@@ -507,124 +526,226 @@ export class GmailIndexer {
   }
 
   /**
-   * Natural Language Semantic & Structured Search over indexed emails
+   * Parses natural language query into clean substantive search tokens
+   * and structured search parameters.
+   */
+  public parseNaturalQuery(query: string): {
+    rawQuery: string;
+    substantiveTokens: string[];
+    senderFilter?: string;
+    hasAttachmentFilter: boolean;
+    pdfOnly: boolean;
+    gmailApiQuery: string;
+  } {
+    const rawQuery = query.trim();
+    const lower = rawQuery.toLowerCase();
+
+    // 1. Extract sender intent (e.g. "from rahul", "from:amazon", "sent by google")
+    let senderFilter: string | undefined;
+    const fromMatch = lower.match(/(?:from:|from\s+|sent\s+by\s+)([a-zA-Z0-9._@-]+)/i);
+    if (fromMatch) {
+      senderFilter = fromMatch[1].trim();
+    }
+
+    // 2. Extract attachment intent
+    const hasAttachmentFilter =
+      lower.includes('attachment') ||
+      lower.includes('attachments') ||
+      lower.includes('pdf') ||
+      lower.includes('invoice') ||
+      lower.includes('receipt') ||
+      lower.includes('doc') ||
+      lower.includes('ticket');
+
+    const pdfOnly = lower.includes('pdf');
+
+    // 3. Extract substantive keywords (removing stop words and sender prefix)
+    const allWords = lower
+      .replace(/["'’]/g, ' ')
+      .replace(/[^\w\s@.-]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 1);
+
+    const substantiveTokens = allWords.filter((word) => {
+      if (STOP_WORDS.has(word)) return false;
+      if (senderFilter && word.toLowerCase() === senderFilter.toLowerCase()) return false;
+      return true;
+    });
+
+    // 4. Construct high-precision Gmail API query string
+    const queryParts: string[] = [];
+
+    if (senderFilter) {
+      queryParts.push(`from:(${senderFilter})`);
+    }
+
+    if (pdfOnly) {
+      queryParts.push('has:attachment filename:pdf');
+    } else if (hasAttachmentFilter && substantiveTokens.length === 0) {
+      queryParts.push('has:attachment');
+    }
+
+    if (substantiveTokens.length > 0) {
+      // Use substantive tokens for Gmail query
+      queryParts.push(substantiveTokens.join(' '));
+    }
+
+    const gmailApiQuery = queryParts.length > 0 ? queryParts.join(' ') : rawQuery;
+
+    return {
+      rawQuery,
+      substantiveTokens,
+      senderFilter,
+      hasAttachmentFilter,
+      pdfOnly,
+      gmailApiQuery,
+    };
+  }
+
+  /**
+   * High-Precision Natural Language Semantic & Structured Search over indexed emails
    */
   public search(query: string): SearchResultItem[] {
     if (!query || query.trim() === '' || this.indexedEmails.length === 0) {
       return [];
     }
 
-    const rawQ = query.trim().toLowerCase();
-    const tokens = rawQ.split(/\s+/).filter((t) => t.length > 1);
+    const parsed = this.parseNaturalQuery(query);
+    const { rawQuery, substantiveTokens, senderFilter, hasAttachmentFilter, pdfOnly } = parsed;
+    const lowerRaw = rawQuery.toLowerCase();
 
-    // Intent & Entity Extraction
-    const isAttachmentQuery =
-      rawQ.includes('pdf') ||
-      rawQ.includes('attachment') ||
-      rawQ.includes('attachments') ||
-      rawQ.includes('doc') ||
-      rawQ.includes('invoice') ||
-      rawQ.includes('receipt') ||
-      rawQ.includes('policy') ||
-      rawQ.includes('ticket');
-
-    // Extract sender filter: e.g. "from Rahul", "from Amazon", "from my bank"
-    let senderIntent = '';
-    const fromMatch = rawQ.match(/from\s+([a-z0-9._-]+)/i);
-    if (fromMatch) {
-      senderIntent = fromMatch[1].toLowerCase();
+    // If query was purely generic (e.g. "show emails" with no specific tokens or filters)
+    if (substantiveTokens.length === 0 && !senderFilter && !hasAttachmentFilter) {
+      return this.indexedEmails.slice(0, 30).map((email) => this.toSearchResultItem(email, 50));
     }
 
-    // Score and rank indexed emails
-    const scoredList = this.indexedEmails.map((email) => {
+    // Score each indexed email
+    const scoredList: { email: IndexedEmail; score: number }[] = [];
+
+    for (const email of this.indexedEmails) {
       let score = 0;
+      let matchedTokenCount = 0;
+
       const lowerSubject = email.subject.toLowerCase();
-      const lowerSender = `${email.senderName} ${email.senderEmail}`.toLowerCase();
+      const lowerSender = `${email.senderName} ${email.senderEmail} ${email.sender}`.toLowerCase();
       const lowerSnippet = email.snippet.toLowerCase();
       const lowerBody = email.plainTextBody.toLowerCase();
       const lowerRecipients = email.recipients.join(' ').toLowerCase();
 
-      // 1. Full query substring matching
-      if (lowerSubject.includes(rawQ)) score += 50;
-      if (lowerSender.includes(rawQ)) score += 40;
-      if (lowerSnippet.includes(rawQ)) score += 25;
-      if (lowerBody.includes(rawQ)) score += 20;
-
-      // 2. Sender intent boost
-      if (senderIntent && (lowerSender.includes(senderIntent) || lowerSubject.includes(senderIntent))) {
-        score += 35;
+      // 1. Exact Full Phrase Match (Massive weight)
+      if (lowerRaw.length > 3) {
+        if (lowerSubject.includes(lowerRaw)) score += 180;
+        else if (lowerSender.includes(lowerRaw)) score += 140;
+        else if (email.attachments.some((a) => a.filename.toLowerCase().includes(lowerRaw))) score += 130;
+        else if (lowerSnippet.includes(lowerRaw)) score += 90;
+        else if (lowerBody.includes(lowerRaw)) score += 60;
       }
 
-      // 3. Attachment intent boost
-      if (isAttachmentQuery && email.hasAttachments) {
-        score += 30;
-        const matchingAttachment = email.attachments.some(
-          (a) =>
-            tokens.some((t) => a.filename.toLowerCase().includes(t)) ||
-            (rawQ.includes('pdf') && a.mimeType.includes('pdf'))
-        );
-        if (matchingAttachment) score += 35;
+      // 2. Sender intent matching
+      if (senderFilter) {
+        if (lowerSender.includes(senderFilter.toLowerCase())) {
+          score += 100;
+        } else if (lowerSubject.includes(senderFilter.toLowerCase())) {
+          score += 40;
+        } else {
+          // If query explicitly specified "from X" and this email is not from X, penalize heavily
+          score -= 60;
+        }
       }
 
-      // 4. Token matches
-      tokens.forEach((token) => {
-        if (lowerSubject.includes(token)) score += 12;
-        if (lowerSender.includes(token)) score += 10;
-        if (email.attachments.some((a) => a.filename.toLowerCase().includes(token))) score += 15;
-        if (lowerSnippet.includes(token)) score += 6;
-        if (lowerBody.includes(token)) score += 4;
-        if (lowerRecipients.includes(token)) score += 5;
-        if (email.bookingRef?.toLowerCase().includes(token)) score += 25;
-        if (email.price?.toLowerCase().includes(token)) score += 20;
+      // 3. Attachment intent matching
+      if (hasAttachmentFilter) {
+        if (email.hasAttachments) {
+          score += 40;
+          if (pdfOnly && email.attachments.some((a) => a.mimeType.includes('pdf') || a.filename.toLowerCase().endsWith('.pdf'))) {
+            score += 50;
+          }
+        } else if (substantiveTokens.length === 0) {
+          // If user specifically asked for attachments and email has none
+          continue;
+        }
+      }
+
+      // 4. Substantive Token Multi-Field Matching
+      substantiveTokens.forEach((token) => {
+        let tokenMatched = false;
+
+        // Subject match (Highest importance)
+        if (lowerSubject.includes(token)) {
+          score += 65;
+          tokenMatched = true;
+        }
+
+        // Sender match
+        if (lowerSender.includes(token)) {
+          score += 45;
+          tokenMatched = true;
+        }
+
+        // Attachment filename match
+        if (email.attachments.some((a) => a.filename.toLowerCase().includes(token))) {
+          score += 50;
+          tokenMatched = true;
+        }
+
+        // Entity match (Booking ref, order number, price)
+        if (email.bookingRef?.toLowerCase().includes(token)) {
+          score += 55;
+          tokenMatched = true;
+        }
+        if (email.price?.toLowerCase().includes(token)) {
+          score += 40;
+        }
+
+        // Snippet / Body match
+        if (lowerSnippet.includes(token)) {
+          score += 25;
+          tokenMatched = true;
+        } else if (lowerBody.includes(token)) {
+          score += 15;
+          tokenMatched = true;
+        }
+
+        // Recipient match
+        if (lowerRecipients.includes(token)) {
+          score += 15;
+          tokenMatched = true;
+        }
+
+        if (tokenMatched) {
+          matchedTokenCount++;
+        }
       });
 
-      // 5. Recency boost (mild)
-      const daysOld = (Date.now() - email.timestamp) / (1000 * 60 * 60 * 24);
-      if (daysOld < 7) score += 5;
-      else if (daysOld < 30) score += 3;
-
-      return { email, score };
-    });
-
-    // Filter by threshold score > 0
-    const filtered = scoredList.filter((item) => item.score > 0);
-    filtered.sort((a, b) => b.score - a.score);
-
-    // Convert top results to standard SearchResultItem
-    return filtered.slice(0, 50).map(({ email }) => {
-      const tags: string[] = ['Gmail', 'Email'];
-      if (email.hasAttachments) {
-        email.attachments.forEach((a) => tags.push(`📎 ${a.filename}`));
+      // Token coverage constraint:
+      // If user typed 2+ substantive tokens, require matching at least 50% of the keywords
+      if (substantiveTokens.length >= 2) {
+        const coverageRatio = matchedTokenCount / substantiveTokens.length;
+        if (coverageRatio === 1) {
+          score += 50; // Bonus for 100% keyword match
+        } else if (coverageRatio < 0.4 && !senderFilter) {
+          // If matches less than half of substantive tokens, eliminate false positives
+          score = 0;
+        }
+      } else if (substantiveTokens.length === 1 && matchedTokenCount === 0 && !senderFilter) {
+        score = 0;
       }
-      if (email.bookingRef) tags.push(`Ref: ${email.bookingRef}`);
 
-      // Open in Gmail link: inbox / thread URL
-      const gmailUrl = email.threadId
-        ? `https://mail.google.com/mail/u/0/#inbox/${email.threadId}`
-        : `https://mail.google.com/mail/u/0/#all/${email.id}`;
+      // Strict minimum score threshold (eliminates unrelated emails)
+      if (score >= 35) {
+        scoredList.push({ email, score });
+      }
+    }
 
-      return {
-        id: `gmail-real-${email.id}`,
-        title: email.subject || '(No Subject)',
-        preview: email.snippet || email.plainTextBody.slice(0, 160) || 'Gmail email message',
-        source: 'gmail',
-        category: 'email',
-        date: email.date,
-        timestamp: email.timestamp,
-        metadata: {
-          sender: email.sender,
-          recipients: email.recipients,
-          bookingRef: email.bookingRef,
-          price: email.price,
-          tags,
-          contentFull: email.plainTextBody,
-          url: gmailUrl,
-          attachments: email.attachments,
-          fileType: email.hasAttachments ? 'attachment' : 'email',
-          fileSize: email.attachments[0]?.size,
-        },
-      };
+    // Sort strictly by relevance score descending, using timestamp as secondary tiebreaker
+    scoredList.sort((a, b) => {
+      if (b.score !== a.score) {
+        return b.score - a.score;
+      }
+      return b.email.timestamp - a.email.timestamp;
     });
+
+    return scoredList.slice(0, 50).map(({ email, score }) => this.toSearchResultItem(email, score));
   }
 
   /**
@@ -635,9 +756,11 @@ export class GmailIndexer {
     if (!token || !query || query.trim() === '') return [];
 
     try {
-      const qParam = encodeURIComponent(query.trim());
-      // Query entire mailbox with query string
-      const url = `https://www.googleapis.com/gmail/v1/users/me/messages?q=${qParam}&maxResults=25`;
+      const parsed = this.parseNaturalQuery(query);
+      const qParam = encodeURIComponent(parsed.gmailApiQuery);
+
+      // Query entire mailbox with optimized query string across all labels/folders
+      const url = `https://www.googleapis.com/gmail/v1/users/me/messages?q=${qParam}&maxResults=40`;
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -652,7 +775,7 @@ export class GmailIndexer {
         return [];
       }
 
-      // Check which ones are already indexed
+      // Check which matching messages are already in local index
       const existingIdMap = new Map<string, IndexedEmail>();
       this.indexedEmails.forEach((em) => existingIdMap.set(em.id, em));
 
@@ -661,9 +784,9 @@ export class GmailIndexer {
         .filter((id: string) => !existingIdMap.has(id));
 
       if (missingIds.length > 0) {
-        // Concurrently fetch message details
+        // Concurrently fetch message details for missing matches (up to 25 items)
         const fetched = await Promise.all(
-          missingIds.slice(0, 15).map((id: string) => this.fetchMessageDetails(token, id))
+          missingIds.slice(0, 25).map((id: string) => this.fetchMessageDetails(token, id))
         );
 
         let addedCount = 0;
@@ -677,16 +800,55 @@ export class GmailIndexer {
 
         if (addedCount > 0) {
           this.itemsCount = this.indexedEmails.length;
-          this.persistStorage();
+          await this.persistStorage();
         }
       }
 
-      // Re-run local scoring to get beautifully ranked and enriched results
+      // Return high-precision ranked results
       return this.search(query);
     } catch (e: any) {
       console.warn('Gmail searchLiveMailbox error:', e);
       return [];
     }
+  }
+
+  /**
+   * Converts an IndexedEmail to a standard SearchResultItem with tags and metadata
+   */
+  private toSearchResultItem(email: IndexedEmail, relevanceScore: number): SearchResultItem {
+    const tags: string[] = ['Gmail', 'Email'];
+    if (email.hasAttachments) {
+      email.attachments.forEach((a) => tags.push(`📎 ${a.filename}`));
+    }
+    if (email.bookingRef) tags.push(`Ref: ${email.bookingRef}`);
+
+    // Open in Gmail link: inbox / thread URL
+    const gmailUrl = email.threadId
+      ? `https://mail.google.com/mail/u/0/#inbox/${email.threadId}`
+      : `https://mail.google.com/mail/u/0/#all/${email.id}`;
+
+    return {
+      id: `gmail-real-${email.id}`,
+      title: email.subject || '(No Subject)',
+      preview: email.snippet || email.plainTextBody.slice(0, 160) || 'Gmail email message',
+      source: 'gmail',
+      category: 'email',
+      date: email.date,
+      timestamp: email.timestamp,
+      relevanceScore,
+      metadata: {
+        sender: email.sender,
+        recipients: email.recipients,
+        bookingRef: email.bookingRef,
+        price: email.price,
+        tags,
+        contentFull: email.plainTextBody,
+        url: gmailUrl,
+        attachments: email.attachments,
+        fileType: email.hasAttachments ? 'attachment' : 'email',
+        fileSize: email.attachments[0]?.size,
+      },
+    };
   }
 
   /**
@@ -734,17 +896,16 @@ export class GmailIndexer {
   }
 
   /**
-   * Clears all indexed Gmail data from memory and storage
+   * Clears all indexed Gmail data from memory, storage, and IndexedDB
    */
-  public clearIndex(): void {
+  public async clearIndex(): Promise<void> {
     this.indexedEmails = [];
     this.itemsCount = 0;
     this.lastSyncTime = 'Not Synced';
-    localStorage.removeItem(STORAGE_KEY_EMAILS);
+    localStorage.removeItem(STORAGE_KEY_EMAILS_BACKUP);
     localStorage.removeItem(STORAGE_KEY_COUNT);
     localStorage.removeItem(STORAGE_KEY_LAST_SYNC);
-    localStorage.removeItem(STORAGE_KEY_LAST_TS);
-    localStorage.removeItem(STORAGE_KEY_LAST_HISTORY_ID);
+    await gmailStorage.clearAll();
   }
 }
 

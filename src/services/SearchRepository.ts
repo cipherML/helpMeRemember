@@ -37,10 +37,18 @@ export class SearchRepository {
     const providerResults = await Promise.all(searchPromises);
     let combinedResults = providerResults.flat();
 
-    // Fallback: search local mock dataset but ONLY for connected sources or local files/notes
+    const isGmailConnected = serviceConnectionManager.isProviderConnected('gmail');
+
+    // Fallback: search local mock dataset for offline demo sources (e.g. chats, photos)
+    // but strictly exclude mock emails if Gmail is actually connected.
     if (combinedResults.length === 0) {
       const q = trimmedQuery.toLowerCase();
       combinedResults = MOCK_SEARCH_RESULTS.filter((item) => {
+        // If Gmail is connected, never show mock Gmail items
+        if (item.source === 'gmail' && isGmailConnected) {
+          return false;
+        }
+
         const isSourceConnected =
           item.source === 'files' ||
           item.source === 'notes' ||
@@ -60,13 +68,20 @@ export class SearchRepository {
       });
     }
 
-    // Filter by connected sources strictly
+    // Filter by connected sources strictly (never show disconnected sources unless local files/notes)
     combinedResults = combinedResults.filter(
       (item) =>
         item.source === 'files' ||
         item.source === 'notes' ||
         serviceConnectionManager.isProviderConnected(item.source)
     );
+
+    // If Gmail is connected, ensure NO mock gmail items slipped through
+    if (isGmailConnected) {
+      combinedResults = combinedResults.filter(
+        (item) => !(item.source === 'gmail' && !item.id.startsWith('gmail-real-'))
+      );
+    }
 
     // Filter by Category Chip
     if (categoryFilter !== 'all') {
@@ -88,11 +103,19 @@ export class SearchRepository {
       combinedResults = combinedResults.filter((item) => item.collection === collectionFilter);
     }
 
-    // Remove duplicates by ID and sort chronologically / by relevance
+    // Remove duplicates by ID
     const uniqueMap = new Map<string, SearchResultItem>();
     combinedResults.forEach((item) => uniqueMap.set(item.id, item));
 
-    return Array.from(uniqueMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+    // Sort primarily by Relevance Score (descending), secondary by Timestamp (recency)
+    return Array.from(uniqueMap.values()).sort((a, b) => {
+      const scoreA = a.relevanceScore ?? 0;
+      const scoreB = b.relevanceScore ?? 0;
+      if (scoreA !== scoreB) {
+        return scoreB - scoreA;
+      }
+      return b.timestamp - a.timestamp;
+    });
   }
 
   /**

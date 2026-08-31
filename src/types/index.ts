@@ -41,6 +41,7 @@ export interface SearchResultItem {
   date: string;
   timestamp: number; // for chronological sorting
   collection?: CollectionType;
+  relevanceScore?: number;
   metadata?: {
     fileSize?: string;
     fileType?: string;
@@ -56,6 +57,7 @@ export interface SearchResultItem {
     contentFull?: string;
     url?: string;
     status?: string;
+    attachments?: any[];
   };
 }
 

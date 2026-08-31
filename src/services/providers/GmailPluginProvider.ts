@@ -106,89 +106,23 @@ export class GmailPluginProvider implements IPluginProvider {
   async search(query: string): Promise<SearchResultItem[]> {
     if (!this.isConnected || !query || query.trim() === '') return [];
 
-    // 1. Search locally indexed real Gmail messages using natural language semantic matching
+    // 1. Search locally indexed Gmail messages using natural language semantic scoring
     const localResults = gmailIndexer.search(query);
-    if (localResults.length > 0) {
-      return localResults;
-    }
 
-    // 2. Direct real-time Gmail API query if token is present
+    // 2. Query the entire live Gmail cloud mailbox (all folders, all years, all labels)
     const token = googleAuthRepository.getGmailAccessToken();
     if (token) {
       try {
-        const qParam = encodeURIComponent(query.trim());
-        const response = await fetch(
-          `https://www.googleapis.com/gmail/v1/users/me/messages?q=${qParam}&maxResults=15`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
-
-        if (response.ok) {
-          const data = await response.json();
-          if (data.messages && Array.isArray(data.messages)) {
-            // Trigger quick background index of these matched messages
-            const fetched = await Promise.all(
-              data.messages.slice(0, 8).map(async (m: { id: string }) => {
-                const detailRes = await fetch(
-                  `https://www.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=full`,
-                  { headers: { Authorization: `Bearer ${token}` } }
-                );
-                if (detailRes.ok) {
-                  return detailRes.json();
-                }
-                return null;
-              })
-            );
-
-            const items: SearchResultItem[] = [];
-            fetched.forEach((msg) => {
-              if (!msg) return;
-              const headers: Record<string, string> = {};
-              if (msg.payload?.headers) {
-                msg.payload.headers.forEach((h: { name: string; value: string }) => {
-                  headers[h.name.toLowerCase()] = h.value;
-                });
-              }
-
-              const subject = headers['subject'] || '(No Subject)';
-              const from = headers['from'] || 'Unknown Sender';
-              const dateStr = headers['date'] || '';
-              const timestampNum = msg.internalDate ? parseInt(msg.internalDate, 10) : dateStr ? new Date(dateStr).getTime() : Date.now();
-              const formattedDate = new Date(timestampNum).toLocaleDateString('en-US', {
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric',
-              });
-
-              items.push({
-                id: `gmail-real-${msg.id}`,
-                title: subject,
-                preview: msg.snippet || 'Gmail email message',
-                source: 'gmail',
-                category: 'email',
-                date: formattedDate,
-                timestamp: timestampNum,
-                metadata: {
-                  sender: from,
-                  url: msg.threadId
-                    ? `https://mail.google.com/mail/u/0/#inbox/${msg.threadId}`
-                    : `https://mail.google.com/mail/u/0/#all/${msg.id}`,
-                  tags: ['Gmail', 'Email'],
-                  contentFull: msg.snippet,
-                },
-              });
-            });
-
-            if (items.length > 0) return items;
-          }
+        const liveResults = await gmailIndexer.searchLiveMailbox(token, query);
+        if (liveResults.length > 0) {
+          return liveResults;
         }
       } catch (err) {
-        console.warn('Real-time Gmail query error:', err);
+        console.warn('Gmail live mailbox search error:', err);
       }
     }
 
-    return [];
+    return localResults;
   }
 
   async disconnect(): Promise<boolean> {

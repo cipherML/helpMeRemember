@@ -102,8 +102,8 @@ export class GmailIndexer {
 
   public persistStorage(): void {
     try {
-      // Keep up to 300 most recent indexed emails in storage to prevent quota errors
-      const toSave = this.indexedEmails.slice(0, 300);
+      // Keep up to 600 most recent indexed emails in storage to prevent quota errors
+      const toSave = this.indexedEmails.slice(0, 600);
       localStorage.setItem(STORAGE_KEY_EMAILS, JSON.stringify(toSave));
       localStorage.setItem(STORAGE_KEY_COUNT, this.itemsCount.toString());
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, this.lastSyncTime);
@@ -112,10 +112,10 @@ export class GmailIndexer {
       console.warn('Failed to persist Gmail index:', e);
       // Fallback: save lighter payload without full bodies
       try {
-        const lightweight = this.indexedEmails.slice(0, 200).map((em) => ({
+        const lightweight = this.indexedEmails.slice(0, 400).map((em) => ({
           ...em,
           htmlBody: undefined,
-          plainTextBody: em.plainTextBody.slice(0, 1000),
+          plainTextBody: em.plainTextBody.slice(0, 500),
         }));
         localStorage.setItem(STORAGE_KEY_EMAILS, JSON.stringify(lightweight));
       } catch (err) {
@@ -340,7 +340,7 @@ export class GmailIndexer {
   }
 
   /**
-   * Main synchronization routine: Fetches messages via pagination,
+   * Main synchronization routine: Fetches messages via pagination across all mailbox sections,
    * performs incremental update, parses attachments, and updates search index.
    */
   public async sync(
@@ -360,20 +360,20 @@ export class GmailIndexer {
     }
 
     this.isSyncing = true;
-    const maxMessages = options?.maxMessages || 200;
+    const maxMessages = options?.maxMessages || 600;
 
     try {
-      // Step 1: Discover message list
+      // Step 1: Discover message list across the whole mailbox
       if (options?.onProgress) {
         options.onProgress({ discovered: 0, indexed: 0, phase: 'discovering' });
       }
 
       let allMessageIds: string[] = [];
       let pageToken: string | undefined = undefined;
-      const targetDiscovered = Math.min(maxMessages, 300);
+      const targetDiscovered = maxMessages;
 
       do {
-        const listUrl = `https://www.googleapis.com/gmail/v1/users/me/messages?maxResults=50${
+        const listUrl = `https://www.googleapis.com/gmail/v1/users/me/messages?maxResults=100${
           pageToken ? `&pageToken=${pageToken}` : ''
         }`;
 
@@ -414,8 +414,8 @@ export class GmailIndexer {
       const newIdsToFetch = allMessageIds.filter((id) => !existingIdMap.has(id));
       const newlyFetchedEmails: IndexedEmail[] = [];
 
-      // Concurrently fetch message details in batches of 6
-      const BATCH_SIZE = 6;
+      // Concurrently fetch message details in batches of 10
+      const BATCH_SIZE = 10;
       for (let i = 0; i < newIdsToFetch.length; i += BATCH_SIZE) {
         const batch = newIdsToFetch.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
@@ -625,6 +625,68 @@ export class GmailIndexer {
         },
       };
     });
+  }
+
+  /**
+   * Searches the entire Gmail mailbox via the live Gmail API (all folders, all years, all labels)
+   * and dynamically fetches, parses, and indexes any new matching messages.
+   */
+  public async searchLiveMailbox(token: string, query: string): Promise<SearchResultItem[]> {
+    if (!token || !query || query.trim() === '') return [];
+
+    try {
+      const qParam = encodeURIComponent(query.trim());
+      // Query entire mailbox with query string
+      const url = `https://www.googleapis.com/gmail/v1/users/me/messages?q=${qParam}&maxResults=25`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (!res.ok) {
+        if (res.status === 401) throw new Error('TOKEN_EXPIRED');
+        return [];
+      }
+
+      const data = await res.json();
+      if (!data.messages || !Array.isArray(data.messages) || data.messages.length === 0) {
+        return [];
+      }
+
+      // Check which ones are already indexed
+      const existingIdMap = new Map<string, IndexedEmail>();
+      this.indexedEmails.forEach((em) => existingIdMap.set(em.id, em));
+
+      const missingIds = data.messages
+        .map((m: any) => m.id)
+        .filter((id: string) => !existingIdMap.has(id));
+
+      if (missingIds.length > 0) {
+        // Concurrently fetch message details
+        const fetched = await Promise.all(
+          missingIds.slice(0, 15).map((id: string) => this.fetchMessageDetails(token, id))
+        );
+
+        let addedCount = 0;
+        fetched.forEach((item) => {
+          if (item && !existingIdMap.has(item.id)) {
+            this.indexedEmails.unshift(item);
+            existingIdMap.set(item.id, item);
+            addedCount++;
+          }
+        });
+
+        if (addedCount > 0) {
+          this.itemsCount = this.indexedEmails.length;
+          this.persistStorage();
+        }
+      }
+
+      // Re-run local scoring to get beautifully ranked and enriched results
+      return this.search(query);
+    } catch (e: any) {
+      console.warn('Gmail searchLiveMailbox error:', e);
+      return [];
+    }
   }
 
   /**

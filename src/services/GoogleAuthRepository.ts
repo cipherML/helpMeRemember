@@ -6,6 +6,7 @@ import { handleAppError } from '../utils/errorHandler';
 export class GoogleAuthRepository {
   private static instance: GoogleAuthRepository;
   private driveAccessToken: string | null = localStorage.getItem('REMEMBER_DRIVE_ACCESS_TOKEN');
+  private gmailAccessToken: string | null = localStorage.getItem('REMEMBER_GMAIL_ACCESS_TOKEN');
 
   private constructor() {}
 
@@ -18,6 +19,10 @@ export class GoogleAuthRepository {
 
   public getDriveAccessToken(): string | null {
     return this.driveAccessToken || localStorage.getItem('REMEMBER_DRIVE_ACCESS_TOKEN');
+  }
+
+  public getGmailAccessToken(): string | null {
+    return this.gmailAccessToken || localStorage.getItem('REMEMBER_GMAIL_ACCESS_TOKEN');
   }
 
   public getConnectedEmail(): string {
@@ -33,6 +38,27 @@ export class GoogleAuthRepository {
     }
   }
 
+  public setGmailAccessToken(token: string, email?: string) {
+    this.gmailAccessToken = token;
+    localStorage.setItem('REMEMBER_GMAIL_ACCESS_TOKEN', token);
+    localStorage.setItem('REMEMBER_GMAIL_TOKEN_TIMESTAMP', Date.now().toString());
+    if (email) {
+      localStorage.setItem('REMEMBER_CONNECTED_EMAIL', email);
+    }
+  }
+
+  public clearGmailAccessToken() {
+    this.gmailAccessToken = null;
+    localStorage.removeItem('REMEMBER_GMAIL_ACCESS_TOKEN');
+    localStorage.removeItem('REMEMBER_GMAIL_TOKEN_TIMESTAMP');
+  }
+
+  public clearDriveAccessToken() {
+    this.driveAccessToken = null;
+    localStorage.removeItem('REMEMBER_DRIVE_ACCESS_TOKEN');
+    localStorage.removeItem('REMEMBER_DRIVE_TOKEN_TIMESTAMP');
+  }
+
   /**
    * Authenticates user using Firebase Google Auth when configured,
    * or falls back to standard Google OAuth popup flow.
@@ -41,12 +67,14 @@ export class GoogleAuthRepository {
     if (isFirebaseConfigured() && auth) {
       try {
         const provider = new GoogleAuthProvider();
-        // Force Google Account Chooser screen every time so user can pick any account (work, personal, etc.)
+        // Force Google Account Chooser screen every time so user can pick any account
         provider.setCustomParameters({
           prompt: 'select_account',
         });
         if (scope) {
-          scope.split(' ').forEach((s) => provider.addScope(s));
+          scope.split(' ').forEach((s) => {
+            if (s.trim()) provider.addScope(s.trim());
+          });
         }
         const result = await signInWithPopup(auth, provider);
         const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -54,7 +82,13 @@ export class GoogleAuthRepository {
         const fbUser = result.user;
         
         if (credential?.accessToken) {
-          this.setDriveAccessToken(credential.accessToken, fbUser.email || undefined);
+          if (scope.includes('gmail')) {
+            this.setGmailAccessToken(credential.accessToken, fbUser.email || undefined);
+          } else if (scope.includes('drive')) {
+            this.setDriveAccessToken(credential.accessToken, fbUser.email || undefined);
+          } else {
+            this.setDriveAccessToken(credential.accessToken, fbUser.email || undefined);
+          }
         } else if (fbUser.email) {
           localStorage.setItem('REMEMBER_CONNECTED_EMAIL', fbUser.email);
         }
@@ -71,13 +105,16 @@ export class GoogleAuthRepository {
         };
 
         return { user: userProfile, token };
-      } catch (error) {
+      } catch (error: any) {
         const handled = handleAppError(error);
-        throw new Error(handled.userFriendlyMessage);
+        if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+          throw new Error('Gmail access was not granted.');
+        }
+        throw new Error(handled.userFriendlyMessage || "Couldn't connect to Gmail. Please try again.");
       }
     }
 
-    // Standard Google OAuth Popup flow
+    // Standard Google OAuth Popup flow fallback
     return new Promise((resolve, reject) => {
       localStorage.removeItem('REMEMBER_GOOGLE_AUTH_RESULT');
 
@@ -96,7 +133,7 @@ export class GoogleAuthRepository {
 
       if (!popup) {
         alert('Popup blocked by browser. Please allow popups for this site to sign in with Google.');
-        reject(new Error('Popup blocked'));
+        reject(new Error('Popup blocked by browser. Please allow popups to connect Gmail.'));
         return;
       }
 
@@ -108,7 +145,11 @@ export class GoogleAuthRepository {
           window.removeEventListener('message', messageHandler);
           if (timer) clearInterval(timer);
           if (event.data.token) {
-            this.setDriveAccessToken(event.data.token);
+            if (scope.includes('gmail')) {
+              this.setGmailAccessToken(event.data.token);
+            } else {
+              this.setDriveAccessToken(event.data.token);
+            }
           }
           resolve({
             user: event.data.user,
@@ -129,7 +170,11 @@ export class GoogleAuthRepository {
             clearInterval(timer);
             window.removeEventListener('message', messageHandler);
             if (parsed.token) {
-              this.setDriveAccessToken(parsed.token);
+              if (scope.includes('gmail')) {
+                this.setGmailAccessToken(parsed.token);
+              } else {
+                this.setDriveAccessToken(parsed.token);
+              }
             }
             resolve({ user: parsed.user, token: parsed.token });
             return;
@@ -143,7 +188,7 @@ export class GoogleAuthRepository {
           window.removeEventListener('message', messageHandler);
 
           if (!handled) {
-            reject(new Error('Sign in was cancelled by user'));
+            reject(new Error('Gmail access was not granted.'));
           }
         }
       }, 400);
@@ -152,11 +197,14 @@ export class GoogleAuthRepository {
 
   public async authenticateScope(scope: string, serviceName: string): Promise<boolean> {
     try {
-      await this.signInWithGoogle(scope);
+      const res = await this.signInWithGoogle(scope);
+      if (scope.includes('gmail') && res.token) {
+        this.setGmailAccessToken(res.token);
+      }
       return true;
-    } catch (e) {
+    } catch (e: any) {
       console.warn(`Authorization for ${serviceName} scope failed`, e);
-      return false;
+      throw e;
     }
   }
 
@@ -170,7 +218,9 @@ export class GoogleAuthRepository {
     }
     localStorage.removeItem('REMEMBER_GOOGLE_AUTH_RESULT');
     localStorage.removeItem('REMEMBER_DRIVE_ACCESS_TOKEN');
+    localStorage.removeItem('REMEMBER_GMAIL_ACCESS_TOKEN');
     this.driveAccessToken = null;
+    this.gmailAccessToken = null;
     return true;
   }
 }

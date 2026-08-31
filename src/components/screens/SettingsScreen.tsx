@@ -57,25 +57,49 @@ export const SettingsScreen: React.FC = () => {
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [syncingProviderId, setSyncingProviderId] = useState<string | null>(null);
+
   // Handlers
   const handleConnectClick = (provider: IPluginProvider) => {
+    setAuthError(null);
     setSelectedAuthProvider(provider);
   };
 
   const handleAuthConfirm = async () => {
     if (!selectedAuthProvider) return;
     setIsAuthorizing(true);
+    setAuthError(null);
 
-    await serviceConnectionManager.authenticateService(selectedAuthProvider.id);
-    setProviders([...serviceConnectionManager.getAllProviders()]);
-    setPrivacyMetrics(privacyManager.getMetrics());
-    setIsAuthorizing(false);
+    try {
+      await serviceConnectionManager.authenticateService(selectedAuthProvider.id);
+      setProviders([...serviceConnectionManager.getAllProviders()]);
+      setPrivacyMetrics(privacyManager.getMetrics());
+      const target = selectedAuthProvider;
+      setSelectedAuthProvider(null);
 
-    const target = selectedAuthProvider;
-    setSelectedAuthProvider(null);
+      // Immediately trigger background indexing progress modal
+      setIndexingProvider(target);
+    } catch (err: any) {
+      console.warn('Authorization error:', err);
+      setAuthError(err.message || 'Authorization could not be completed. Please try again.');
+    } finally {
+      setIsAuthorizing(false);
+    }
+  };
 
-    // Immediately trigger background indexing progress modal
-    setIndexingProvider(target);
+  const handleSyncClick = async (provider: IPluginProvider) => {
+    setSyncingProviderId(provider.id);
+    try {
+      await provider.sync();
+      setProviders([...serviceConnectionManager.getAllProviders()]);
+      setPrivacyMetrics(privacyManager.getMetrics());
+    } catch (err: any) {
+      console.error('Manual sync error:', err);
+      setAuthError(err.message || 'Synchronization failed.');
+    } finally {
+      setSyncingProviderId(null);
+    }
   };
 
   const handleDisconnectConfirm = async () => {
@@ -213,12 +237,30 @@ export const SettingsScreen: React.FC = () => {
         </button>
       </div>
 
+      {/* Auth Error Notification Banner */}
+      {authError && (
+        <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-700 dark:text-red-400 text-xs flex items-center justify-between gap-3 animate-in fade-in">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-base shrink-0">error</span>
+            <span>{authError}</span>
+          </div>
+          <button
+            onClick={() => setAuthError(null)}
+            className="p-1 rounded-full hover:bg-red-500/10 transition-colors"
+          >
+            <span className="material-symbols-outlined text-sm">close</span>
+          </button>
+        </div>
+      )}
+
       {/* Tab Content Display */}
       {activeTab === 'services' && (
         <ConnectedServicesSection
           providers={providers}
           onDisconnectClick={(provider) => setTargetDisconnectService(provider)}
           onConnectClick={handleConnectClick}
+          onSyncClick={handleSyncClick}
+          syncingProviderId={syncingProviderId}
         />
       )}
 
